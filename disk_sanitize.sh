@@ -64,42 +64,26 @@ root_parent_disk(){
 }
 
 list_disks(){
-  kv() {
-    # extract KEY="value" from one lsblk -P line
-    local key="$1" line="$2" v
-    v="${line#*$key=\""}"
-    [[ "$v" == "$line" ]] && { echo ""; return; }
-    echo "${v%%\"*}"
-  }
-
   lsblk -dn -e 7 -P -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE |
   while IFS= read -r line; do
-    local name size model serial rota tran type dev mps swaps in_use
-    name="$(kv NAME "$line")"
-    type="$(kv TYPE "$line")"
-    [[ "$type" == "disk" ]] || continue
+    unset NAME SIZE MODEL SERIAL ROTA TRAN TYPE
+    eval "$line"   # safe here: data comes from lsblk
 
-    size="$(kv SIZE "$line")"
-    model="$(kv MODEL "$line")"
-    serial="$(kv SERIAL "$line")"
-    rota="$(kv ROTA "$line")"
-    tran="$(kv TRAN "$line")"
+    [[ "${TYPE:-}" == "disk" ]] || continue
+    local dev="/dev/$NAME"
 
-    dev="/dev/$name"
-
-    # aggregate all mountpoints below the disk (partitions, dm-crypt, etc.)
-    mps="$(lsblk -ln "$dev" -o MOUNTPOINTS 2>/dev/null | awk 'NF{printf "%s%s", (c++?",":""), $0} END{print ""}')"
-
-    # include swap partitions below the disk
-    swaps="$(swap_children "$dev" 2>/dev/null | awk 'NF{printf "%s%s", (c++?",":""), $0} END{print ""}')"
+    # aggregate mountpoints below the disk (parts, dm-crypt, etc.)
+    local mps swaps in_use
+    mps="$(lsblk -ln "$dev" -o MOUNTPOINTS 2>/dev/null | sed '/^$/d' | paste -sd',' -)"
+    swaps="$(swap_children "$dev" 2>/dev/null | sed '/^$/d' | paste -sd',' -)"
     [[ -n "$swaps" ]] && mps="${mps:+$mps,}[SWAP:$swaps]"
 
     in_use="no"; [[ -n "$mps" ]] && in_use="yes"
     [[ -z "$mps" ]] && mps="-"
-    [[ -z "$serial" ]] && serial="-"
+    [[ -z "${SERIAL:-}" ]] && SERIAL="-"
 
     printf "%-6s %-7s %-30.30s %-18.18s %-4s %-6s %-4s %-5s %s\n" \
-      "$name" "$size" "$model" "$serial" "$rota" "$tran" "$type" "$in_use" "$mps"
+      "$NAME" "$SIZE" "${MODEL:-}" "$SERIAL" "$ROTA" "${TRAN:-}" "$TYPE" "$in_use" "$mps"
   done
 }
 
