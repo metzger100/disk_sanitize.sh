@@ -64,7 +64,24 @@ root_parent_disk(){
 }
 
 list_disks(){
-  lsblk -dpn -e 7 -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE
+  # Tab-separated to keep MODEL (with spaces) intact
+  lsblk -dn -e 7 --output-separator $'\t' -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE |
+  while IFS=$'\t' read -r name size model serial rota tran type; do
+    [[ "$type" == "disk" ]] || continue
+    local dev="/dev/$name"
+
+    # Collect all mountpoints below this disk (parts, dm-crypt, etc.)
+    local mps swaps in_use
+    mps="$(lsblk -ln "$dev" -o MOUNTPOINTS | awk 'NF{print}' | paste -sd',' -)"
+    swaps="$(swap_children "$dev" 2>/dev/null | paste -sd',' -)"
+
+    [[ -n "$swaps" ]] && mps="${mps:+$mps,}[SWAP:$swaps]"
+    in_use="no"; [[ -n "$mps" ]] && in_use="yes"
+    [[ -z "$mps" ]] && mps="-"
+
+    printf "%-6s %-7s %-30.30s %-18.18s %-4s %-6s %-4s %-6s %s\n" \
+      "$name" "$size" "$model" "$serial" "$rota" "$tran" "$type" "$in_use" "$mps"
+  done
 }
 
 mounted_children(){
