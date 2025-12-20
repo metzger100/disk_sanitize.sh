@@ -64,7 +64,7 @@ root_parent_disk(){
 }
 
 list_disks(){
-  lsblk -d -e 7 -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE | awk '$7=="disk"{print}'
+  lsblk -dpn -e 7 -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE
 }
 
 mounted_children(){
