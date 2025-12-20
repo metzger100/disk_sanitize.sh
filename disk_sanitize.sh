@@ -482,7 +482,7 @@ main(){
   esac
 
   info "Detected disks:"
-  echo "NAME SIZE MODEL SERIAL ROTA TRAN TYPE"
+  echo "NAME   SIZE    MODEL                          SERIAL             ROTA TRAN   TYPE INUSE  MOUNTPOINTS"
   list_disks
   echo
 
