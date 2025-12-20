@@ -64,27 +64,7 @@ root_parent_disk(){
 }
 
 list_disks(){
-  lsblk -dn -e 7 -P -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE |
-  while IFS= read -r line; do
-    unset NAME SIZE MODEL SERIAL ROTA TRAN TYPE
-    eval "$line"   # safe here: data comes from lsblk
-
-    [[ "${TYPE:-}" == "disk" ]] || continue
-    local dev="/dev/$NAME"
-
-    # aggregate mountpoints below the disk (parts, dm-crypt, etc.)
-    local mps swaps in_use
-    mps="$(lsblk -ln "$dev" -o MOUNTPOINTS 2>/dev/null | sed '/^$/d' | paste -sd',' -)"
-    swaps="$(swap_children "$dev" 2>/dev/null | sed '/^$/d' | paste -sd',' -)"
-    [[ -n "$swaps" ]] && mps="${mps:+$mps,}[SWAP:$swaps]"
-
-    in_use="no"; [[ -n "$mps" ]] && in_use="yes"
-    [[ -z "$mps" ]] && mps="-"
-    [[ -z "${SERIAL:-}" ]] && SERIAL="-"
-
-    printf "%-6s %-7s %-30.30s %-18.18s %-4s %-6s %-4s %-5s %s\n" \
-      "$NAME" "$SIZE" "${MODEL:-}" "$SERIAL" "$ROTA" "${TRAN:-}" "$TYPE" "$in_use" "$mps"
-  done
+   lsblk -dpn -e 7 -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE
 }
 
 mounted_children(){
@@ -502,7 +482,7 @@ main(){
   esac
 
   info "Detected disks:"
-  echo "NAME   SIZE    MODEL                          SERIAL             ROTA TRAN   TYPE INUSE  MOUNTPOINTS"
+  echo "NAME     SIZE     MODEL                         SERIAL         ROTA TRAN   TYPE"
   list_disks
   echo
 
