@@ -22,7 +22,7 @@ have(){ command -v "$1" >/dev/null 2>&1; }
 need_root(){ [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "Run as root (e.g. sudo ./disk_sanitize.sh)."; }
 
 need_cmds(){
-  local req=(lsblk findmnt blockdev umount wipefs dd sync awk sed grep blkid date)
+  local req=(lsblk findmnt blockdev umount wipefs dd sync awk sed grep blkid date paste tee)
   local miss=()
   for c in "${req[@]}"; do have "$c" || miss+=("$c"); done
   ((${#miss[@]}==0)) || die "Missing tools: ${miss[*]}"
@@ -63,13 +63,39 @@ root_parent_disk(){
   [[ "$src" =~ ^/dev/ ]] && { echo "$src"; return 0; }
 }
 
+# ---------- Disk listing (robust; shows mounts aggregated from children) ----------
 list_disks(){
-   lsblk -dpn -e 7 -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE
+  # Robust gegen set -euo pipefail: keine Pipe; per-disk lsblk Fehler werden abgefangen.
+  local lines
+  lines="$(lsblk -dn -e 7 -P -o NAME,SIZE,MODEL,SERIAL,ROTA,TRAN,TYPE 2>/dev/null || true)"
+
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+
+    unset NAME SIZE MODEL SERIAL ROTA TRAN TYPE
+    eval "$line" 2>/dev/null || continue
+    [[ "${TYPE:-}" == "disk" ]] || continue
+
+    local dev="/dev/${NAME:-?}"
+
+    # Mountpoints aller Children sammeln (inkl. [SWAP] wenn aktiv)
+    local mps
+    mps="$({ lsblk -ln "$dev" -o MOUNTPOINTS 2>/dev/null || true; } | sed '/^$/d' | paste -sd',' -)"
+
+    local in_use="no"
+    [[ -n "$mps" ]] && in_use="yes"
+    [[ -z "$mps" ]] && mps="-"
+
+    printf "%-9s %-7s %-30.30s %-18.18s %-4s %-6s %-4s %-5s %s\n" \
+      "$dev" "${SIZE:-?}" "${MODEL:-}" "${SERIAL:--}" "${ROTA:-?}" "${TRAN:-?}" "${TYPE:-?}" "$in_use" "$mps"
+  done <<<"$lines"
+
+  return 0
 }
 
 mounted_children(){
   local dev="$1"
-  lsblk -ln "$dev" -o NAME,MOUNTPOINT | awk 'NF==2{print "/dev/"$1" -> "$2}'
+  lsblk -ln "$dev" -o NAME,MOUNTPOINTS | awk 'NF==2{print "/dev/"$1" -> "$2}'
 }
 
 swap_children(){
@@ -96,7 +122,7 @@ try_unmount_all(){
     [[ -n "${mp:-}" ]] || continue
     warn "umount: /dev/$name ($mp)"
     umount "/dev/$name" || die "umount /dev/$name failed (busy?)."
-  done < <(lsblk -ln "$dev" -o NAME,MOUNTPOINT | awk 'NF==2{print $1" "$2}')
+  done < <(lsblk -ln "$dev" -o NAME,MOUNTPOINTS | awk 'NF==2{print $1" "$2}')
 }
 
 has_active_holders(){
@@ -192,7 +218,6 @@ hdparm_is_locked(){
 }
 
 hdparm_is_frozen(){
-  # FIX: must not treat "not frozen" as frozen
   local I="$1" line
   line="$(echo "$I" | awk '
     BEGIN{sec=0}
@@ -206,7 +231,6 @@ hdparm_is_frozen(){
 }
 
 hdparm_maybe_sanitize_supported_hint(){
-  # Heuristic: there is no stable single line; look for "sanitize" anywhere in IDENTIFY output.
   local I="$1"
   echo "$I" | grep -qi "sanitize"
 }
@@ -240,7 +264,6 @@ show_audit_summary(){
     echo
     echo "Identify (excerpt):"
     echo "$I" | awk '
-      BEGIN{p=0}
       /^Model Number:/ || /^Device Model:/ || /^Serial Number:/ || /^Firmware Revision:/ {print}
     '
     echo
@@ -323,14 +346,14 @@ hdparm_security_erase(){
   ATA_PW_SET=1
 
   info "Setting temporary ATA security password (p)"
-  with_interrupt_guard hdparm --user-master u --security-set-pass "$ATA_PW" "$dev"
+  with_interrupt_guard hdparm --user-master u --security-set-pass "$ATA_PW" "$dev" || die "security-set-pass failed."
 
   if [[ "$enhanced" == "yes" ]]; then
     info "Starting ATA ENHANCED SECURITY ERASE UNIT (do not interrupt)"
-    with_interrupt_guard hdparm --user-master u --security-erase-enhanced "$ATA_PW" "$dev"
+    with_interrupt_guard hdparm --user-master u --security-erase-enhanced "$ATA_PW" "$dev" || die "security-erase-enhanced failed."
   else
     info "Starting ATA SECURITY ERASE UNIT (do not interrupt)"
-    with_interrupt_guard hdparm --user-master u --security-erase "$ATA_PW" "$dev"
+    with_interrupt_guard hdparm --user-master u --security-erase "$ATA_PW" "$dev" || die "security-erase failed."
   fi
 
   ATA_PW_SET=0
@@ -366,15 +389,15 @@ hdparm_sanitize_run(){
   case "$mode" in
     crypto)
       info "Starting ATA SANITIZE: CRYPTO SCRAMBLE"
-      hdparm --yes-i-know-what-i-am-doing --sanitize-crypto-scramble "$dev"
+      hdparm --yes-i-know-what-i-am-doing --sanitize-crypto-scramble "$dev" || return 1
       ;;
     block)
       info "Starting ATA SANITIZE: BLOCK ERASE"
-      hdparm --yes-i-know-what-i-am-doing --sanitize-block-erase "$dev"
+      hdparm --yes-i-know-what-i-am-doing --sanitize-block-erase "$dev" || return 1
       ;;
     overwrite)
       info "Starting ATA SANITIZE: OVERWRITE"
-      hdparm --yes-i-know-what-i-am-doing --sanitize-overwrite "$dev"
+      hdparm --yes-i-know-what-i-am-doing --sanitize-overwrite "$dev" || return 1
       ;;
     *) die "Unknown SANITIZE mode: $mode" ;;
   esac
@@ -388,6 +411,7 @@ hdparm_sanitize_run(){
 
   info "Sanitize status after:"
   hdparm_sanitize_status "$dev" || true
+  return 0
 }
 
 # --------------------------
@@ -418,11 +442,12 @@ sg_sanitize_run(){
   have sg_sanitize || die "sg_sanitize is missing (apt install sg3-utils)."
   local dev="$1" mode="$2"  # block|crypto|overwrite_zero
   case "$mode" in
-    crypto)         info "SCSI SANITIZE: CRYPTO ERASE";    sg_sanitize --crypto --wait "$dev" ;;
-    block)          info "SCSI SANITIZE: BLOCK ERASE";     sg_sanitize --block --wait "$dev" ;;
-    overwrite_zero) info "SCSI SANITIZE: OVERWRITE zero";  sg_sanitize --overwrite --zero --wait "$dev" ;;
+    crypto)         info "SCSI SANITIZE: CRYPTO ERASE";    sg_sanitize --crypto --wait "$dev" || return 1 ;;
+    block)          info "SCSI SANITIZE: BLOCK ERASE";     sg_sanitize --block  --wait "$dev" || return 1 ;;
+    overwrite_zero) info "SCSI SANITIZE: OVERWRITE zero";  sg_sanitize --overwrite --zero --wait "$dev" || return 1 ;;
     *) die "Unknown sg_sanitize mode: $mode" ;;
   esac
+  return 0
 }
 
 # --------------------------
@@ -482,7 +507,7 @@ main(){
   esac
 
   info "Detected disks:"
-  echo "NAME     SIZE     MODEL                         SERIAL         ROTA TRAN   TYPE"
+  echo "NAME      SIZE    MODEL                          SERIAL             ROTA TRAN   TYPE INUSE MOUNTPOINTS"
   list_disks
   echo
 
@@ -544,14 +569,14 @@ main(){
   case "$cls" in
     sata_hdd) info "Class: SATA HDD (direct).";;
     sata_ssd) info "Class: SATA SSD (direct).";;
-    usb_or_bridge) warn "Class: USB/bridge. AUTO tries ATA first (if passthrough works), otherwise SCSI/Discard best-effort." ;;
+    usb_or_bridge) warn "Class: USB/bridge. AUTO tries ATA first (if passthrough works), otherwise SCSI SANITIZE/secure discard best-effort." ;;
   esac
 
   mapfile -t luks_parts < <(luks_partitions_on_disk "$dev" || true)
 
   local opts=() tags=()
 
-  opts+=("AUTO (strongly preferred): SSD => ATA SANITIZE crypto->block->overwrite; HDD => Enhanced SEU; USB/bridge => try ATA first, otherwise SCSI SANITIZE/secure discard best-effort")
+  opts+=("AUTO (strongly preferred): SSD => ATA SANITIZE crypto->block->overwrite; HDD => Enhanced SEU; USB/bridge => try ATA first, otherwise SCSI SANITIZE/secure discard best-effort; HDD fallback => dd zeros if nothing else succeeds")
   tags+=("auto")
 
   if hdparm_has_sanitize; then
@@ -594,7 +619,7 @@ main(){
     tags+=("crypto_erase")
   fi
 
-  opts+=("Metadata only (wipefs/sgdisk) — NOT forensically secure")
+  opts+=("Metadata only (wipefs/sgdisk) — NOT forensically secure (will exit non-zero)")
   tags+=("meta_only")
 
   opts+=("Abort")
@@ -608,80 +633,124 @@ main(){
 
   confirm_phrase "WIPE $dev"
 
+  # Track whether any destructive wipe action actually succeeded.
+  # If this stays 0, only metadata steps may have run => NOT a successful wipe.
+  local DID_DESTRUCTIVE=0
+
   case "$sel" in
     auto)
-      # AUTO: on USB/bridge, try ATA first (SAT passthrough), otherwise SCSI/Discard.
+      # AUTO: try ATA first (if passthrough works), then SCSI/Discard best-effort.
       if have hdparm && hdparm_info "$dev" >/dev/null 2>&1; then
         local I; I="$(hdparm_info "$dev")"
         warn "AUTO: ATA passthrough via hdparm -I seems to work (possible even via some bridges)."
         # SSD-like: prefer sanitize; HDD-like: prefer enhanced SEU
         if [[ "$rota" == "0" ]]; then
           if hdparm_has_sanitize && hdparm_maybe_sanitize_supported_hint "$I"; then
-            hdparm_sanitize_run "$dev" crypto || hdparm_sanitize_run "$dev" block || hdparm_sanitize_run "$dev" overwrite
+            if hdparm_sanitize_run "$dev" crypto; then DID_DESTRUCTIVE=1
+            elif hdparm_sanitize_run "$dev" block; then DID_DESTRUCTIVE=1
+            elif hdparm_sanitize_run "$dev" overwrite; then DID_DESTRUCTIVE=1
+            fi
           elif hdparm_supports_security "$I"; then
-            if hdparm_supports_enhanced_seu "$I"; then hdparm_security_erase "$dev" yes
-            else hdparm_security_erase "$dev" no
+            if hdparm_supports_enhanced_seu "$I"; then
+              hdparm_security_erase "$dev" yes; DID_DESTRUCTIVE=1
+            else
+              hdparm_security_erase "$dev" no;  DID_DESTRUCTIVE=1
             fi
           else
             warn "AUTO: ATA works, but neither SANITIZE hints nor Security Erase support is detectable."
-            # fall through
           fi
         else
           if hdparm_supports_security "$I" && ! hdparm_is_frozen "$I"; then
-            if hdparm_supports_enhanced_seu "$I"; then hdparm_security_erase "$dev" yes
-            else hdparm_security_erase "$dev" no
+            if hdparm_supports_enhanced_seu "$I"; then
+              hdparm_security_erase "$dev" yes; DID_DESTRUCTIVE=1
+            else
+              hdparm_security_erase "$dev" no;  DID_DESTRUCTIVE=1
             fi
           else
             warn "AUTO: ATA Security Erase not possible/supported (or frozen)."
-            # fall through
           fi
         fi
       fi
 
       # If ATA did not run/work: SCSI/Discard best-effort (especially USB)
-      if have sg_sanitize; then
-        sg_sanitize_run "$dev" crypto || sg_sanitize_run "$dev" block || sg_sanitize_run "$dev" overwrite_zero || true
+      if (( DID_DESTRUCTIVE==0 )) && have sg_sanitize; then
+        if sg_sanitize_run "$dev" crypto; then DID_DESTRUCTIVE=1
+        elif sg_sanitize_run "$dev" block; then DID_DESTRUCTIVE=1
+        elif sg_sanitize_run "$dev" overwrite_zero; then DID_DESTRUCTIVE=1
+        fi
       fi
-      if have blkdiscard; then
-        if blkdiscard_has_secure; then do_blkdiscard_secure "$dev" || do_blkdiscard "$dev" || true
-        else do_blkdiscard "$dev" || true
+      if (( DID_DESTRUCTIVE==0 )) && have blkdiscard; then
+        if blkdiscard_has_secure; then
+          if do_blkdiscard_secure "$dev"; then DID_DESTRUCTIVE=1
+          elif do_blkdiscard "$dev"; then DID_DESTRUCTIVE=1
+          fi
+        else
+          if do_blkdiscard "$dev"; then DID_DESTRUCTIVE=1; fi
         fi
       fi
 
-      # SATA SSD: no dd fallback in AUTO (manual only)
-      if [[ "$cls" == "sata_ssd" ]]; then
-        info "AUTO (SATA SSD): no dd fallback was used."
+      # dd fallback for SATA HDD ONLY, and ONLY if nothing destructive succeeded.
+      if [[ "$cls" == "sata_hdd" && $DID_DESTRUCTIVE -eq 0 ]]; then
+        warn "AUTO: No device-native erase/sanitize/discard succeeded. Falling back to 1× full overwrite with zeros (HDD)."
+        overwrite_zero "$dev" "16M"
+        DID_DESTRUCTIVE=1
+      fi
+
+      # SATA SSD: still no dd fallback in AUTO (manual only)
+      if [[ "$cls" == "sata_ssd" && $DID_DESTRUCTIVE -eq 0 ]]; then
+        warn "AUTO (SATA SSD): No destructive wipe method succeeded. This run would otherwise be metadata-only."
       fi
       ;;
-    ata_sanitize_crypto)    hdparm_sanitize_run "$dev" crypto ;;
-    ata_sanitize_block)     hdparm_sanitize_run "$dev" block ;;
-    ata_sanitize_overwrite) hdparm_sanitize_run "$dev" overwrite ;;
+    ata_sanitize_crypto)    hdparm_sanitize_run "$dev" crypto;    DID_DESTRUCTIVE=1 ;;
+    ata_sanitize_block)     hdparm_sanitize_run "$dev" block;     DID_DESTRUCTIVE=1 ;;
+    ata_sanitize_overwrite) hdparm_sanitize_run "$dev" overwrite; DID_DESTRUCTIVE=1 ;;
     ata_eseu)
       I="$(hdparm_info "$dev" || true)"; [[ -n "$I" ]] || die "hdparm -I failed."
       hdparm_supports_enhanced_seu "$I" || die "Enhanced Secure Erase is not reported as supported."
       hdparm_security_erase "$dev" yes
+      DID_DESTRUCTIVE=1
       ;;
-    ata_seu) hdparm_security_erase "$dev" no ;;
-    scsi_crypto)         sg_sanitize_run "$dev" crypto ;;
-    scsi_block)          sg_sanitize_run "$dev" block ;;
-    scsi_overwrite_zero) sg_sanitize_run "$dev" overwrite_zero ;;
-    discard_secure)      do_blkdiscard_secure "$dev" ;;
-    discard)             do_blkdiscard "$dev" ;;
+    ata_seu)
+      hdparm_security_erase "$dev" no
+      DID_DESTRUCTIVE=1
+      ;;
+    scsi_crypto)
+      sg_sanitize_run "$dev" crypto
+      DID_DESTRUCTIVE=1
+      ;;
+    scsi_block)
+      sg_sanitize_run "$dev" block
+      DID_DESTRUCTIVE=1
+      ;;
+    scsi_overwrite_zero)
+      sg_sanitize_run "$dev" overwrite_zero
+      DID_DESTRUCTIVE=1
+      ;;
+    discard_secure)
+      do_blkdiscard_secure "$dev"
+      DID_DESTRUCTIVE=1
+      ;;
+    discard)
+      do_blkdiscard "$dev"
+      DID_DESTRUCTIVE=1
+      ;;
     dd_zero)
       if [[ "$cls" != "sata_hdd" ]]; then
         warn "SSD/Flash: dd overwrite is NOT forensically reliable."
         confirm_phrase "I ACCEPT SSD/FLASH RISK $dev"
       fi
       overwrite_zero "$dev" "16M"
+      DID_DESTRUCTIVE=1
       ;;
     crypto_erase)
       ((${#luks_parts[@]}>=1)) || die "No LUKS partitions found."
       menu "Select LUKS partition (crypto-erase)" "${luks_parts[@]}"
       local lc lp; lc="$(read_choice "${#luks_parts[@]}")"; lp="${luks_parts[$((lc-1))]}"
       crypto_erase_luks "$lp"
+      DID_DESTRUCTIVE=1
       ;;
     meta_only)
-      info "Metadata-only: not forensically secure."
+      warn "Metadata-only selected: this is NOT a secure wipe and will exit non-zero."
       ;;
     abort) die "Aborted." ;;
     *) die "Unknown selection." ;;
@@ -691,6 +760,12 @@ main(){
 
   sync
   echo
+
+  # Enforce: wipefs/sgdisk alone must never be treated as success.
+  if (( DID_DESTRUCTIVE==0 )); then
+    die "No destructive wipe method succeeded; only metadata removal (wipefs/sgdisk) may have run. NOT a successful wipe."
+  fi
+
   info "Done: $dev"
   if [[ -n "$LOG_FILE" ]]; then
     info "Log: $LOG_FILE"
